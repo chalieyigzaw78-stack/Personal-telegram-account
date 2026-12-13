@@ -22,6 +22,11 @@ ENV VARS:
   TG_SESSION_STRING=
   AWAY_MESSAGE=Hi {name}! Chalie is currently not active, will reply soon.
   AWAY_IMAGE_PATH=./away_robot.jpg
+  AWAY_DEFAULT_HOURS=0   (auto-expire away mode after N hours when you send plain .away; 0 = never)
+  AWAY_REPLY_COOLDOWN_MIN=60   (a person gets the away message again after this many minutes; 0 = every message)
+  AWAY_DELETE_AFTER=10   (seconds before the away message is deleted from their chat; 0 = never delete)
+  AWAY_NOTIFY_CONTACTS=true   (message everyone who got the away reply when you are back)
+  AWAY_BACK_MESSAGE=Chalie is back online 👋
   FORWARD_TARGET=
   FORWARD_ALL_FROM=id1,id2,@username3
   FORWARD_KEYWORDS=urgent,invoice
@@ -37,6 +42,12 @@ ENV VARS:
   DOWNLOADER_BOT=     default Gozilla_bot
   QUALITY=            default 854p
   JOB_TIMEOUT=        seconds to wait per download (default 300)
+
+  --- Lyrics bot (leave empty to disable) ---
+  LYRICS_BOT_TOKEN=   token of YOUR new bot from @BotFather
+  LYRICS_SOURCE_BOT=  username of the existing lyrics bot to ask
+  LYRICS_TIMEOUT=     seconds to wait for each source-bot reply (default 60)
+  LYRICS_PICK_TIMEOUT= seconds the user has to choose a track (default 90)
 """
 
 import os
@@ -44,6 +55,9 @@ import re
 import math as _math
 import asyncio
 import threading
+import time
+import tempfile
+from urllib.parse import quote_plus
 from datetime import datetime, date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from dotenv import load_dotenv
@@ -64,6 +78,11 @@ AWAY_MESSAGE = os.environ.get(
 )
 
 AWAY_IMAGE_PATH = os.environ.get("AWAY_IMAGE_PATH", "./away_robot.jpg")
+AWAY_DEFAULT_HOURS = float(os.environ.get("AWAY_DEFAULT_HOURS", "0") or 0)
+AWAY_NOTIFY_CONTACTS = os.environ.get("AWAY_NOTIFY_CONTACTS", "true").lower() == "true"
+AWAY_REPLY_COOLDOWN_MIN = float(os.environ.get("AWAY_REPLY_COOLDOWN_MIN", "60") or 0)
+AWAY_DELETE_AFTER = int(os.environ.get("AWAY_DELETE_AFTER", "10") or 0)
+AWAY_BACK_MESSAGE = os.environ.get("AWAY_BACK_MESSAGE", "Chalie is back online 👋")
 
 # --- Auto-forward config ---
 FORWARD_TARGET = os.environ.get("FORWARD_TARGET", "")
@@ -110,9 +129,29 @@ BRIDGE_ENABLED = bool(YT_SCHEDULER_BOT)
 # --- About-me bot config ---
 ABOUT_BOT_TOKEN = os.environ.get("ABOUT_BOT_TOKEN", "").strip()
 
+
+# --- Lyrics bot config (users -> YOUR bot -> source lyrics bot -> back to user) ---
+LYRICS_BOT_TOKEN = os.environ.get("LYRICS_BOT_TOKEN", "").strip()
+LYRICS_SOURCE_BOT = os.environ.get("LYRICS_SOURCE_BOT", "").strip().lstrip("@")
+LYRICS_TIMEOUT = int(os.environ.get("LYRICS_TIMEOUT", "60"))
+LYRICS_PICK_TIMEOUT = int(os.environ.get("LYRICS_PICK_TIMEOUT", "90"))
+LYRICS_ENABLED = bool(LYRICS_BOT_TOKEN and LYRICS_SOURCE_BOT)
+
+lyrics_client = None
+lyrics_jobs = None
+lyrics_username = ""
+lyrics_current = {"user_id": None, "job_id": 0, "stage": None, "clicked": set(),
+                  "choices": [], "title": "", "last": 0.0,
+                  "listed": None, "picked": None, "first": None}
+
 # In-memory state
 is_away = False
 already_replied_to = set()
+away_until = None             # monotonic time when away mode expires (None = never)
+away_started = None           # monotonic time when away mode started
+away_senders = {}             # {sender_id: {"name", "count"}} who wrote while away
+away_last_reply = {}          # {sender_id: monotonic time of the last away reply}
+my_id = None                  # your own Telegram user id (set in main)
 forward_target_entity = None
 forward_all_from_ids = set()
 forward_exclude_ids = set()   # never forward from these IDs
@@ -172,6 +211,116 @@ async def offline_keepalive_loop():
         if is_away:
             await set_telegram_offline(True)
         await asyncio.sleep(30)
+
+
+# --- Away expiry + "I'm back" notification ---
+
+def _fmt_duration(seconds: int) -> str:
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m or not parts:
+        parts.append(f"{m}m")
+    return " ".join(parts)
+
+
+async def notify_me(text: str):
+    """
+    Messages sent by a BOT to you trigger a real push notification.
+    Messages you send to your own Saved Messages do not, so we use a bot when
+    one is configured (you must press /start on that bot once) and fall back
+    to Saved Messages otherwise.
+    """
+    if my_id:
+        for bot in (bot_client, lyrics_client):
+            if bot is not None:
+                try:
+                    await bot.send_message(my_id, text)
+                    return
+                except Exception as e:
+                    print(f"[notify] bot send failed (press /start on the bot?): {e}")
+    try:
+        await client.send_message("me", text)
+    except Exception as e:
+        print(f"[notify] Saved Messages send failed: {e}")
+
+
+async def end_away(reason: str):
+    """Turn away mode off (reason: 'manual' or 'expired') and notify you."""
+    global is_away, away_until, away_started
+    if not is_away:
+        return
+    elapsed = int(time.monotonic() - away_started) if away_started else 0
+    senders = dict(away_senders)
+    replied = set(already_replied_to)
+
+    is_away = False
+    away_until = None
+    away_started = None
+    already_replied_to.clear()
+    away_senders.clear()
+    away_last_reply.clear()
+    await set_telegram_offline(False)
+
+    head = "⏰ Away mode expired" if reason == "expired" else "✅ Away mode ended"
+    lines = [f"{head} — you were away {_fmt_duration(elapsed)}."]
+    if senders:
+        total = sum(v["count"] for v in senders.values())
+        lines.append(f"📨 {total} message(s) from {len(senders)} person(s):")
+        for v in sorted(senders.values(), key=lambda x: -x["count"]):
+            lines.append(f"  • {v['name']}: {v['count']}")
+    else:
+        lines.append("📭 Nobody wrote to you while you were away.")
+    await notify_me("\n".join(lines))
+    print(f"[state] Away mode ended ({reason})")
+
+    # Optional: tell the people who got the away reply that you are back
+    if AWAY_NOTIFY_CONTACTS:
+        for uid in replied:
+            try:
+                name = senders.get(uid, {}).get("name", "")
+                try:
+                    msg = AWAY_BACK_MESSAGE.format(name=name)
+                except (KeyError, IndexError):
+                    msg = AWAY_BACK_MESSAGE
+                await client.send_message(uid, msg)
+                await asyncio.sleep(2)
+            except Exception as e:
+                print(f"[state] Could not notify {uid}: {e}")
+
+
+async def away_expiry_loop():
+    while True:
+        await asyncio.sleep(15)
+        if is_away and away_until is not None and time.monotonic() >= away_until:
+            print("[state] Away mode expired")
+            try:
+                await end_away("expired")
+            except Exception as e:
+                print(f"[state] end_away failed: {e}")
+
+
+async def _delete_later(chat_id, messages, delay):
+    await asyncio.sleep(delay)
+    try:
+        ids = [m.id for m in messages if m is not None]
+        if ids:
+            await client.delete_messages(chat_id, ids, revoke=True)
+            print(f"[auto-reply] Deleted away message(s) in chat {chat_id}")
+    except Exception as e:
+        print(f"[auto-reply] Could not delete away message: {e}")
+
+
+def schedule_away_delete(chat_id, messages):
+    """Delete the away reply (for both sides) a few seconds after sending it."""
+    if AWAY_DELETE_AFTER > 0 and messages:
+        asyncio.create_task(_delete_later(chat_id, messages, AWAY_DELETE_AFTER))
 
 
 # --- Math calculator (scientific, full order of operations) ---
@@ -585,23 +734,37 @@ async def mirror_copy(message, target):
 
 @client.on(events.NewMessage(outgoing=True, chats="me"))
 async def toggle_handler(event):
-    global is_away, already_replied_to, about_pages
+    global is_away, already_replied_to, about_pages, away_until, away_started
     raw = (event.raw_text or "").strip()
     text = raw.lower()
 
-    if text == ".away":
+    away_match = re.match(r'^\.away(?:\s+(\d+)\s*([mhd]))?$', text)
+    if away_match:
+        # .away          -> AWAY_DEFAULT_HOURS (0 = until .back)
+        # .away 30m / .away 2h / .away 1d -> auto-expire after that time
+        amount, unit = away_match.groups()
+        seconds = 0
+        if amount:
+            seconds = int(amount) * {"m": 60, "h": 3600, "d": 86400}[unit]
+        elif AWAY_DEFAULT_HOURS > 0:
+            seconds = int(AWAY_DEFAULT_HOURS * 3600)
         is_away = True
         already_replied_to.clear()
+        away_senders.clear()
+        away_last_reply.clear()
+        away_started = time.monotonic()
+        away_until = (away_started + seconds) if seconds else None
         await set_telegram_offline(True)
-        await event.reply(f"✅ Away mode ON ({datetime.now().strftime('%H:%M')})")
-        print("[state] Away mode enabled")
+        when = f"for {_fmt_duration(seconds)}" if seconds else "until you send .back"
+        await event.reply(f"✅ Away mode ON {when}")
+        print(f"[state] Away mode enabled ({when})")
 
     elif text == ".back":
-        is_away = False
-        already_replied_to.clear()
-        await set_telegram_offline(False)
-        await event.reply(f"✅ Away mode OFF ({datetime.now().strftime('%H:%M')})")
-        print("[state] Away mode disabled")
+        if is_away:
+            await end_away("manual")
+            await event.reply("✅ Away mode OFF")
+        else:
+            await event.reply("You are not in away mode.")
 
     elif re.match(r'^\.set\d+\s+', raw, re.IGNORECASE):
         # Format: .set1 Title | Content
@@ -647,14 +810,14 @@ about_bot_username = ""   # resolved at startup from bot_client
 
 async def user_send_about_prompt(sender_id: int):
     """
-    Personal account sends the yes/no prompt.
-    - If bot is available: URL button → opens bot with deep link (works without prior /start)
-    - Fallback: plain text asking them to reply አዎ/አይ
+    Personal account sends the yes/no prompt and returns the sent message.
+    - If bot is available: URL button -> opens bot with deep link (works without prior /start)
+    - Fallback: plain text asking them to reply
     """
     if about_bot_username:
         # URL button — personal accounts CAN send these
         deep_link = f"https://t.me/{about_bot_username}?start=ab{sender_id}"
-        await client.send_message(
+        sent = await client.send_message(
             sender_id,
             "ቻሌ አሁን ኦንላይን አይደለም።\n\nስለ ቻሌ ማወቅ ይፈልጋሉ?",
             buttons=[
@@ -662,9 +825,10 @@ async def user_send_about_prompt(sender_id: int):
             ]
         )
         print(f"[about] Sent URL-button prompt to {sender_id}")
+        return sent
     else:
         # No bot — plain away message
-        await client.send_message(
+        return await client.send_message(
             sender_id,
             "ቻሌ አሁን ኦንላይን አይደለም።\n\nስለ ቻሌ ማወቅ ይፈልጋሉ?\n\n👉 አዎ ወይም አይ ብለው ይላኩ"
         )
@@ -822,6 +986,12 @@ async def message_handler(event):
     entry["count"] += 1
     entry["name"] = name
 
+    # Remember who wrote while away (for the "I'm back" summary)
+    if is_away:
+        rec = away_senders.setdefault(sender_id, {"name": name, "count": 0})
+        rec["count"] += 1
+        rec["name"] = name
+
     # Media organizer
     if event.message.media:
         try:
@@ -867,27 +1037,38 @@ async def message_handler(event):
     # Auto-away reply
     if not is_away:
         return
-    if sender_id in already_replied_to:
+
+    # Per-person timer: a person gets the away message again only after the cooldown
+    now_m = time.monotonic()
+    last = away_last_reply.get(sender_id)
+    if last is not None and (now_m - last) < AWAY_REPLY_COOLDOWN_MIN * 60:
         return
+    away_last_reply[sender_id] = now_m
+    already_replied_to.add(sender_id)
+
+    sent = []   # everything we send here is deleted again after AWAY_DELETE_AFTER seconds
 
     # Send robot image first, then away text
     if AWAY_IMAGE_PATH and os.path.exists(AWAY_IMAGE_PATH):
         try:
-            await client.send_file(sender_id, AWAY_IMAGE_PATH)
+            sent.append(await client.send_file(sender_id, AWAY_IMAGE_PATH))
         except Exception as e:
             print(f"[auto-reply] Failed to send image to {name}: {e}")
     else:
         print(f"[auto-reply] Image not found ({AWAY_IMAGE_PATH}), skipping.")
 
-    already_replied_to.add(sender_id)
+    try:
+        # If about_pages exist, send the interactive about-me prompt
+        if about_pages:
+            sent.append(await user_send_about_prompt(sender_id))
+            print(f"[auto-reply] Sent about-prompt to {name}")
+        else:
+            sent.append(await event.reply(build_away_message(sender)))
+            print(f"[auto-reply] Sent image + away message to {name}")
+    except Exception as e:
+        print(f"[auto-reply] Failed to send away message to {name}: {e}")
 
-    # If about_pages exist, send the interactive about-me prompt
-    if about_pages:
-        await user_send_about_prompt(sender_id)
-        print(f"[auto-reply] Sent about-prompt to {name}")
-    else:
-        await event.reply(build_away_message(sender))
-        print(f"[auto-reply] Sent image + away message to {name}")
+    schedule_away_delete(sender_id, sent)
 
 
 # --- YouTube downloader bridge (runs on the same client as everything above) ---
@@ -979,6 +1160,192 @@ def register_bridge_handlers():
     print(f"[bridge] ✅ Enabled: @{YT_SCHEDULER_BOT} ⇄ @{DOWNLOADER_BOT} (quality {QUALITY})")
 
 
+# --- Lyrics bot bridge ---
+# Flow:
+#   1. user sends a song name to YOUR bot -> we send it to the source bot
+#   2. source bot returns a list (buttons) -> we show it to the USER as buttons
+#   3. user taps a track -> we click that same result on the source bot
+#   4. we click its [Lyrics] button
+#   5. source bot sends the lyrics text -> we copy it to the user (text only, no audio)
+#   6. we add a "Search on YouTube" link button so the user can listen legally
+
+SKIP_BUTTONS = ("more tracks", "create your own")
+MAX_CHOICES = 8
+
+
+def _flat_buttons(msg):
+    if not msg.buttons:
+        return []
+    return [b for row in msg.buttons for b in row]
+
+
+def _clean_title(text: str) -> str:
+    """Remove a leading '• 4:37 •' duration marker from a result title."""
+    t = re.sub(r'^\s*[•·]?\s*\d{1,2}:\d{2}\s*[•·]?\s*', '', text or "").strip()
+    return t or (text or "").strip()
+
+
+async def lyrics_send_to_user(msg, user_id):
+    """Send TEXT only back to the user (audio files are not relayed)."""
+    text = _strip_links(msg.text or "", lyrics_username)
+    if not text:
+        return
+    for i in range(0, len(text), 4000):
+        await lyrics_client.send_message(user_id, text[i:i + 4000])
+
+
+async def lyrics_worker():
+    """One request at a time so replies can't get mixed between users."""
+    while True:
+        user_id, query = await lyrics_jobs.get()
+        cur = lyrics_current
+        cur.update(
+            user_id=user_id, job_id=int(time.time() * 1000), stage="search",
+            clicked=set(), choices=[], title="", last=0.0,
+            listed=asyncio.Event(), picked=asyncio.Event(), first=asyncio.Event(),
+        )
+        try:
+            print(f"[lyrics] Step 1: sending '{query}' to @{LYRICS_SOURCE_BOT}")
+            await client.send_message(LYRICS_SOURCE_BOT, query)
+            await asyncio.wait_for(cur["listed"].wait(), LYRICS_TIMEOUT)      # list shown to user
+            await asyncio.wait_for(cur["picked"].wait(), LYRICS_PICK_TIMEOUT)  # user taps a track
+            await asyncio.wait_for(cur["first"].wait(), LYRICS_TIMEOUT)        # lyrics arrive
+            # wait until the source bot has been quiet for 3 seconds (long lyrics = several messages)
+            while time.monotonic() - cur["last"] < 3:
+                await asyncio.sleep(1)
+            if cur["title"]:
+                url = "https://www.youtube.com/results?search_query=" + quote_plus(cur["title"])
+                await lyrics_client.send_message(
+                    user_id, "🎧 Want to listen to the song?",
+                    buttons=[[Button.url("▶️ Search on YouTube", url=url)]],
+                )
+            print("[lyrics] ✅ Done")
+        except asyncio.TimeoutError:
+            stage = cur["stage"]
+            print(f"[lyrics] ⏱ Timed out at stage '{stage}'")
+            if stage == "choose":
+                text = "⌛ Selection expired. Send the song name again."
+            else:
+                text = "😕 No result. Try another song name."
+            try:
+                await lyrics_client.send_message(user_id, text)
+            except Exception as e:
+                print(f"[lyrics] ❌ {e}")
+        except Exception as e:
+            print(f"[lyrics] ❌ {e}")
+        finally:
+            cur.update(user_id=None, stage=None, choices=[])
+
+
+async def lyrics_source_handler(event):
+    """Messages from the source bot."""
+    cur = lyrics_current
+    user_id = cur["user_id"]
+    if not user_id:
+        return
+    msg = event.message
+    stage = cur["stage"]
+    try:
+        buttons = _flat_buttons(msg)
+        if buttons:
+            if msg.id in cur["clicked"]:
+                return
+            if stage == "search":
+                # Step 2: show the result list to the user as buttons
+                choices = [
+                    b for b in buttons
+                    if (b.text or "").strip()
+                    and not any(x in b.text.lower() for x in SKIP_BUTTONS)
+                ][:MAX_CHOICES]
+                if not choices:
+                    return
+                cur["clicked"].add(msg.id)
+                cur["choices"] = choices
+                cur["stage"] = "choose"
+                rows = [
+                    [Button.inline(_clean_title(b.text)[:60], data=f"lp:{cur['job_id']}:{i}".encode())]
+                    for i, b in enumerate(choices)
+                ]
+                await lyrics_client.send_message(user_id, "🎵 Choose a track:", buttons=rows)
+                print(f"[lyrics] Step 2: showed {len(choices)} results to user")
+                cur["listed"].set()
+            elif stage == "track":
+                # Step 4: click the Lyrics button under the track
+                choice = next((b for b in buttons if "lyrics" in (b.text or "").lower()), None)
+                if choice:
+                    cur["clicked"].add(msg.id)
+                    cur["stage"] = "lyrics"
+                    print("[lyrics] Step 4: clicking Lyrics")
+                    await choice.click()
+            return
+
+        # Step 5: the lyrics text (or "Lyrics are not available...")
+        if stage == "lyrics" and not msg.media:
+            text = (msg.text or "").strip()
+            if not text or "create your own" in text.lower():
+                return
+            await lyrics_send_to_user(msg, user_id)
+            cur["last"] = time.monotonic()
+            if cur["first"]:
+                cur["first"].set()
+    except Exception as e:
+        print(f"[lyrics] ❌ handler failed: {e}")
+
+
+def register_lyrics_handlers():
+    @lyrics_client.on(events.NewMessage(pattern=r"^/start"))
+    async def on_start(event):
+        await event.respond("🎵 Send me a song name and artist.")
+
+    @lyrics_client.on(events.NewMessage(incoming=True))
+    async def on_query(event):
+        q = (event.raw_text or "").strip()
+        if not q or q.startswith("/"):
+            return
+        if lyrics_jobs.qsize() >= 20:
+            await event.respond("Busy, try again in a minute.")
+            return
+        await event.respond("🔎 Searching...")
+        await lyrics_jobs.put((event.sender_id, q))
+
+    @lyrics_client.on(events.CallbackQuery(pattern=rb"^lp:"))
+    async def on_pick(event):
+        """Step 3: the user tapped a track -> click the same result on the source bot."""
+        cur = lyrics_current
+        try:
+            _, job, idx = event.data.decode().split(":")
+            idx = int(idx)
+        except Exception:
+            await event.answer()
+            return
+        if (cur["user_id"] != event.sender_id or str(cur["job_id"]) != job
+                or cur["stage"] != "choose" or idx >= len(cur["choices"])):
+            await event.answer("This list expired. Send the song name again.", alert=True)
+            return
+        choice = cur["choices"][idx]
+        cur["stage"] = "track"
+        cur["title"] = _clean_title(choice.text)
+        await event.answer()
+        try:
+            await event.edit(f"⏳ Getting lyrics for: {cur['title']}", buttons=None)
+        except Exception:
+            pass
+        cur["picked"].set()
+        try:
+            print(f"[lyrics] Step 3: user picked: {cur['title']}")
+            await choice.click()
+        except Exception as e:
+            print(f"[lyrics] ❌ click on source bot failed: {e}")
+
+    # The source bot may add buttons later by editing a message, so handle both
+    client.add_event_handler(
+        lyrics_source_handler, events.NewMessage(from_users=LYRICS_SOURCE_BOT)
+    )
+    client.add_event_handler(
+        lyrics_source_handler, events.MessageEdited(from_users=LYRICS_SOURCE_BOT)
+    )
+
+
 # --- Daily digest ---
 
 async def digest_loop():
@@ -1056,11 +1423,12 @@ def start_ping_server():
 # --- Main ---
 
 async def main():
-    global bridge_jobs, bot_client
+    global bridge_jobs, bot_client, lyrics_client, lyrics_jobs, lyrics_username, my_id
     threading.Thread(target=start_ping_server, daemon=True).start()
     print("Logging in...")
     await client.start()
     print("Logged in. Listening for messages.")
+    my_id = (await client.get_me()).id
     print("Send '.away' or '.back' to your Saved Messages to toggle.")
 
     if not SESSION_STRING:
@@ -1078,6 +1446,7 @@ async def main():
         await set_telegram_offline(True)
 
     asyncio.create_task(offline_keepalive_loop())
+    asyncio.create_task(away_expiry_loop())
     asyncio.create_task(session_keepalive_loop())   # <-- prevents session expiry
 
     # Start secondary bot client for inline buttons
@@ -1098,6 +1467,17 @@ async def main():
         asyncio.create_task(bridge_worker())
     else:
         print("[bridge] YT_SCHEDULER_BOT not set — bridge disabled.")
+
+    if LYRICS_ENABLED:
+        lyrics_jobs = asyncio.Queue()
+        lyrics_client = TelegramClient("lyrics_bot", API_ID, API_HASH)
+        await lyrics_client.start(bot_token=LYRICS_BOT_TOKEN)
+        lyrics_username = (await lyrics_client.get_me()).username or ""
+        register_lyrics_handlers()
+        asyncio.create_task(lyrics_worker())
+        print(f"[lyrics] ✅ @{lyrics_username} ⇄ @{LYRICS_SOURCE_BOT}")
+    else:
+        print("[lyrics] LYRICS_BOT_TOKEN / LYRICS_SOURCE_BOT not set — lyrics bot disabled.")
 
     if DIGEST_ENABLED:
         asyncio.create_task(digest_loop())
