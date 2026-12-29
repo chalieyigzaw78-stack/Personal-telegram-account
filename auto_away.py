@@ -8,6 +8,7 @@ FEATURES:
   - Robot image sent before away text reply
   - Math calculator (any private chat)
   - Auto-forward from specific private chats
+  - Forward EVERYTHING sent to you (any private chat) to one main account
   - Group mirror: forward EVERYTHING from one group to another
   - Media auto-save
   - Daily digest
@@ -27,10 +28,12 @@ ENV VARS:
   AWAY_DELETE_AFTER=10   (seconds before the away message is deleted from their chat; 0 = never delete)
   AWAY_NOTIFY_CONTACTS=true   (message everyone who got the away reply when you are back)
   AWAY_BACK_MESSAGE=Chalie is back online 👋
-  FORWARD_TARGET=
+  FORWARD_TARGET=            (your main account: numeric ID or @username)
+  FORWARD_EVERYTHING=true    (forward EVERY private message sent to you to FORWARD_TARGET)
   FORWARD_ALL_FROM=id1,id2,@username3
   FORWARD_KEYWORDS=urgent,invoice
   FORWARD_ON_MEDIA=true
+  FORWARD_EXCLUDE=609517172  (never forward messages from these IDs/usernames)
   MEDIA_SAVE_DIR=./saved_media
   DIGEST_ENABLED=true
   DIGEST_TIME=20:00
@@ -90,6 +93,8 @@ FORWARD_KEYWORDS = [
     k.strip().lower() for k in os.environ.get("FORWARD_KEYWORDS", "").split(",") if k.strip()
 ]
 FORWARD_ON_MEDIA = os.environ.get("FORWARD_ON_MEDIA", "false").lower() == "true"
+# NEW: forward EVERY private message sent to you to FORWARD_TARGET
+FORWARD_EVERYTHING = os.environ.get("FORWARD_EVERYTHING", "false").lower() == "true"
 FORWARD_ALL_FROM_RAW = [
     x.strip() for x in os.environ.get("FORWARD_ALL_FROM", "").split(",") if x.strip()
 ]
@@ -1009,7 +1014,10 @@ async def message_handler(event):
     # Auto-forward
     should_forward = False
     if forward_target_entity is not None and sender_id not in forward_exclude_ids:
-        if forward_all_from_ids and sender_id in forward_all_from_ids:
+        if FORWARD_EVERYTHING:
+            # Forward every private message sent to you to the main account
+            should_forward = True
+        elif forward_all_from_ids and sender_id in forward_all_from_ids:
             should_forward = True
             print(f"[forward] Matched FORWARD_ALL_FROM: {name}")
         elif event.message.media and FORWARD_ON_MEDIA:
@@ -1405,8 +1413,9 @@ class PingHandler(BaseHTTPRequestHandler):
             mirror = "disabled"
         pairs = f"{len(mirror_pairs)} pairs" if mirror_pairs else "disabled"
         bridge = "on" if BRIDGE_ENABLED else "off"
+        fwd_everything = "on" if FORWARD_EVERYTHING else "off"
         self.wfile.write(
-            f"OK - status: {status} - forward_all_from: {fwd_ids} - mirror: {mirror} - pairs: {pairs} - bridge: {bridge}".encode()
+            f"OK - status: {status} - forward_everything: {fwd_everything} - forward_all_from: {fwd_ids} - mirror: {mirror} - pairs: {pairs} - bridge: {bridge}".encode()
         )
 
     def log_message(self, format, *args):
@@ -1441,6 +1450,12 @@ async def main():
     await resolve_forward_exclude()
     await resolve_group_mirror()
     await resolve_mirror_pairs()
+
+    if FORWARD_EVERYTHING:
+        if forward_target_entity is None:
+            print("[forward] ⚠️ FORWARD_EVERYTHING is on but FORWARD_TARGET could not be resolved.")
+        else:
+            print("[forward] ✅ FORWARD_EVERYTHING on — all private messages go to the target.")
 
     if is_away:
         await set_telegram_offline(True)
